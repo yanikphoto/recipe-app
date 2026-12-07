@@ -7,13 +7,22 @@ import {
     getDoc,
     getDocs,
     getDocsFromServer,
-    query
+    query,
+    writeBatch
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { Recipe, GroceryListItem } from "../types";
 import { imageStore } from "./imageStore";
 
 const MAX_CHUNK_SIZE = 500000; // 500 KB chunks, well below Firestore's 1 MB limit
+
+const sanitizeGroceryItem = (item: GroceryListItem) => ({
+  id: item.id,
+  name: item.name || '',
+  completed: Boolean(item.completed),
+  position: typeof item.position === 'number' ? item.position : 0,
+  updatedAt: item.updatedAt || new Date().toISOString()
+});
 
 export const firestoreSync = {
   // Subscribe to recipes collection in real time
@@ -217,18 +226,36 @@ export const firestoreSync = {
   // Grocery item actions
   async saveGroceryItem(item: GroceryListItem): Promise<void> {
     const docRef = doc(db, "grocery", item.id);
-    const sanitizedItem = {
-      id: item.id,
-      name: item.name || '',
-      completed: Boolean(item.completed),
-      position: typeof item.position === 'number' ? item.position : 0,
-      updatedAt: item.updatedAt || new Date().toISOString()
-    };
-    await setDoc(docRef, sanitizedItem, { merge: true });
+    await setDoc(docRef, sanitizeGroceryItem(item), { merge: true });
+  },
+
+  async saveGroceryItemsBatch(items: GroceryListItem[]): Promise<void> {
+    if (items.length === 0) return;
+    const BATCH_LIMIT = 500;
+    for (let i = 0; i < items.length; i += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const item of items.slice(i, i + BATCH_LIMIT)) {
+        const docRef = doc(db, "grocery", item.id);
+        batch.set(docRef, sanitizeGroceryItem(item), { merge: true });
+      }
+      await batch.commit();
+    }
   },
 
   async deleteGroceryItem(id: string): Promise<void> {
     await deleteDoc(doc(db, "grocery", id));
+  },
+
+  async deleteGroceryItemsBatch(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const BATCH_LIMIT = 500;
+    for (let i = 0; i < ids.length; i += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const id of ids.slice(i, i + BATCH_LIMIT)) {
+        batch.delete(doc(db, "grocery", id));
+      }
+      await batch.commit();
+    }
   },
 
   // Save an image to Firestore (chunked across docs if > 500KB) and to local indexedDB
