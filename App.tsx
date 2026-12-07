@@ -66,6 +66,11 @@ const App: React.FC = () => {
         recipesRef.current = recipes;
     }, [recipes]);
 
+    const groceryListRef = useRef<GroceryListItem[]>(groceryList);
+    useEffect(() => {
+        groceryListRef.current = groceryList;
+    }, [groceryList]);
+
     // Track touch start for in-app swipe right gesture
     const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
@@ -345,9 +350,13 @@ const App: React.FC = () => {
         }
     };
     
+    const generateGroceryId = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : (Date.now().toString(36) + Math.random().toString(36).substring(2, 9));
+
     const toggleGroceryItemFromIngredient = async (ingredient: Ingredient) => {
         const str = `${ingredient.quantity ? `${numberToFraction(ingredient.quantity)} ` : ''}${ingredient.unit || ''} ${ingredient.name}`.trim();
-        const existing = groceryList.find(item => item.name.toLowerCase() === str.toLowerCase() || (ingredient.name && item.name.toLowerCase().includes(ingredient.name.toLowerCase())));
+        const existing = groceryListRef.current.find(item => item.name.toLowerCase() === str.toLowerCase() || (ingredient.name && item.name.toLowerCase().includes(ingredient.name.toLowerCase())));
         if (existing) {
             await deleteGroceryItem(existing.id);
         } else {
@@ -356,35 +365,31 @@ const App: React.FC = () => {
     };
 
     const toggleAllGroceryItems = async (ingredients: Ingredient[], shouldAdd: boolean) => {
+        const currentList = groceryListRef.current;
         if (!shouldAdd) {
-            const itemsToDelete = groceryList.filter(item => 
+            const itemsToDelete = currentList.filter(item => 
                 ingredients.some(ing => item.name.toLowerCase().includes(ing.name.toLowerCase()))
             );
             const deleteIds = new Set(itemsToDelete.map(i => i.id));
+            groceryListRef.current = currentList.filter(i => !deleteIds.has(i.id));
             setGroceryList(prev => prev.filter(i => !deleteIds.has(i.id)));
-            for (const item of itemsToDelete) {
-                try {
-                    await firestoreSync.deleteGroceryItem(item.id);
-                } catch (e) {
-                    console.error("Error deleting grocery item in batch:", e);
-                }
+            try {
+                await firestoreSync.deleteGroceryItemsBatch(itemsToDelete.map(i => i.id));
+            } catch (e) {
+                console.error("Error deleting grocery items in batch:", e);
             }
         } else {
-            const generateId = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') 
-                ? crypto.randomUUID() 
-                : (Date.now().toString(36) + Math.random().toString(36).substring(2, 9));
-            
-            const currentMinPos = groceryList.length > 0 
-                ? Math.min(...groceryList.map(i => typeof i.position === 'number' ? i.position : 0)) 
+            const currentMinPos = currentList.length > 0 
+                ? Math.min(...currentList.map(i => typeof i.position === 'number' ? i.position : 0)) 
                 : 0;
             const newItems: GroceryListItem[] = [];
             
             ingredients.forEach((ing, index) => {
                 const str = `${ing.quantity ? `${numberToFraction(ing.quantity)} ` : ''}${ing.unit || ''} ${ing.name}`.trim();
-                const alreadyExists = groceryList.some(item => item.name.toLowerCase().includes(ing.name.toLowerCase()));
+                const alreadyExists = currentList.some(item => item.name.toLowerCase().includes(ing.name.toLowerCase()));
                 if (!alreadyExists) {
                     newItems.push({
-                        id: generateId(),
+                        id: generateGroceryId(),
                         name: str,
                         completed: false,
                         updatedAt: new Date().toISOString(),
@@ -394,40 +399,35 @@ const App: React.FC = () => {
             });
 
             if (newItems.length > 0) {
+                groceryListRef.current = [...newItems, ...currentList];
                 setGroceryList(prev => [...newItems, ...prev]);
-                for (const item of newItems) {
-                    try {
-                        await firestoreSync.saveGroceryItem(item);
-                    } catch (e) {
-                        console.error("Error adding grocery item in batch:", e);
-                    }
+                try {
+                    await firestoreSync.saveGroceryItemsBatch(newItems);
+                } catch (e) {
+                    console.error("Error adding grocery items in batch:", e);
                 }
             }
         }
     };
         
     const addCustomGroceryItem = async (name: string) => {
-        const generateId = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') 
-            ? crypto.randomUUID() 
-            : (Date.now().toString(36) + Math.random().toString(36).substring(2, 9));
-        
-        let newItem: GroceryListItem;
-        setGroceryList(prev => {
-            const minPos = prev.length > 0 
-                ? Math.min(...prev.map(i => typeof i.position === 'number' ? i.position : 0)) 
-                : 0;
-            newItem = { 
-                id: generateId(), 
-                name, 
-                completed: false, 
-                updatedAt: new Date().toISOString(),
-                position: minPos - 1000 
-            };
-            return [newItem, ...prev.filter(i => i.id !== newItem.id)];
-        });
+        const currentList = groceryListRef.current;
+        const minPos = currentList.length > 0 
+            ? Math.min(...currentList.map(i => typeof i.position === 'number' ? i.position : 0)) 
+            : 0;
+        const newItem: GroceryListItem = { 
+            id: generateGroceryId(), 
+            name, 
+            completed: false, 
+            updatedAt: new Date().toISOString(),
+            position: minPos - 1000 
+        };
+
+        groceryListRef.current = [newItem, ...currentList.filter(i => i.id !== newItem.id)];
+        setGroceryList(prev => [newItem, ...prev.filter(i => i.id !== newItem.id)]);
 
         try {
-            await firestoreSync.saveGroceryItem(newItem!);
+            await firestoreSync.saveGroceryItem(newItem);
         } catch (e) {
             console.error("Error adding grocery item:", e);
         }
@@ -471,6 +471,7 @@ const App: React.FC = () => {
 
     const deleteGroceryItem = async (id: string) => {
         // Optimistic UI update
+        groceryListRef.current = groceryListRef.current.filter(i => i.id !== id);
         setGroceryList(prev => prev.filter(i => i.id !== id));
         try {
             await firestoreSync.deleteGroceryItem(id);
