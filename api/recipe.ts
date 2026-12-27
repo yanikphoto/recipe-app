@@ -42,7 +42,7 @@ const recipeSchema = {
                 properties: {
                     name: { type: Type.STRING, description: "Ingredient name translated to French." },
                     quantity: { type: Type.NUMBER, description: "Numeric quantity. Omit if not specified or unmeasured." },
-                    unit: { type: Type.STRING, description: "Unit in French (e.g. tasse, c. à s., c. à t., g, ml). Empty string if none." },
+                    unit: { type: Type.STRING, description: "Original measurement unit, translated to French when needed. Keep the source unit; do not convert. Use exactly 'c.t.' for teaspoon and 'c.s.' for tablespoon. Empty string if none." },
                     isSectionHeader: { type: Type.BOOLEAN },
                 },
                 required: ['name'],
@@ -89,23 +89,79 @@ async function generateWithFallback(contents: any, schema: any) {
     throw lastError || new Error("Échec de l'extraction avec les modèles disponibles.");
 }
 
+const RECIPE_TRANSLATION_RULES = `Règles de traduction :
+- Si la recette source est en anglais ou dans une autre langue, traduis obligatoirement et intégralement le titre, chaque nom d'ingrédient, les unités et toutes les étapes de préparation en français courant et naturel (ex: 'all-purpose flour' -> 'farine tout-usage', 'baking powder' -> 'poudre à pâte', 'baking soda' -> 'bicarbonate de soude', 'shortening' -> 'graisse végétale', 'heavy cream' -> 'crème 35%', 'cups' -> 'tasses'). Ne laisse aucun terme en anglais dans la recette.
+- Lors de la traduction en français, rends teaspoon / teaspoons / tsp exactement par 'c.t.' et tablespoon / tablespoons / tbsp exactement par 'c.s.'. Conserve la quantité d'origine. Ceci est uniquement une traduction du libellé de l'unité, pas une conversion.
+
+Règles pour les ingrédients :
+- Conserve les quantités et les unités de mesure d'origine. N'effectue aucune conversion d'unités. Ne convertis pas les tasses, cuillères, onces, livres ou autres mesures en grammes, millilitres ou toute autre unité. N'ajoute pas d'équivalents métriques, ni entre parenthèses ni ailleurs dans la recette.
+- Si la source indique déjà une unité métrique (g, kg, ml, l), conserve-la telle quelle, avec la quantité d'origine.
+- Si aucune unité de mesure spécifique n'est applicable (par exemple pour '1 banane' ou '2 œufs'), le champ 'unit' doit être une chaîne vide "". N'utilise pas de termes génériques comme 'unité'.
+- Pour les ingrédients sans quantité chiffrée précise (par exemple 'sel et poivre au goût', 'huile pour la cuisson', 'une pincée de cannelle'), ne mets pas 0 : omets simplement le champ 'quantity' (laisse-le vide) et intègre la précision dans le nom si nécessaire.
+- Pour les quantités exprimées en fractions dans la source (ex: 1/3, 2/3, 1/4, 1/2, 3/4, 1/8, 1 1/3), convertis-les en valeur décimale équivalente précise (par exemple 1/3 -> 0.333, 2/3 -> 0.667, 1/4 -> 0.25, 1/2 -> 0.5, 3/4 -> 0.75, 1 1/3 -> 1.333).
+- Conserve les abréviations françaises telles quelles et ne les traduis pas en anglais (par exemple, ne change pas 'c.s.' en 'tbsp').
+- Ne convertis pas les températures (ex: °F) présentes dans la source ; conserve l'unité de température originale sans modification.
+- Si les ingrédients sont groupés en sections (par ex. 'Marinade', 'Sauce'), représente ces sections comme des éléments dans la liste d'ingrédients avec 'isSectionHeader' à true et le titre de la section dans le champ 'name'. Les ingrédients qui suivent un tel en-tête appartiennent à cette section.`;
+
+function compactUnit(unit: string): string {
+    return unit
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/\p{M}/gu, '')
+        .replace(/[^a-z]/g, '');
+}
+
+function normalizeFrenchSpoonUnit(unit: string | undefined): string {
+    if (!unit) return '';
+    const compact = compactUnit(unit);
+    if (/^(tsp|tsps|teaspoon|teaspoons|ct|cat|cuillereathe|cuilleresathe)$/.test(compact)) {
+        return 'c.t.';
+    }
+    if (/^(tbsp|tbsps|tbs|tablespoon|tablespoons|cs|cas|cuillereasoupe|cuilleresasoupe)$/.test(compact)) {
+        return 'c.s.';
+    }
+    return unit;
+}
+
+function normalizeFrenchSpoonLabels(text: string): string {
+    return text
+        .replace(/\b(teaspoons?|tsps?)\b/gi, 'c.t.')
+        .replace(/\b(tablespoons?|tbsps?|tbs)\b/gi, 'c.s.')
+        .replace(/cuill[eè]res?\s+[àa]\s+th[eé](?!\w)/gi, 'c.t.')
+        .replace(/cuill[eè]res?\s+[àa]\s+soupe(?!\w)/gi, 'c.s.')
+        .replace(/\bc\.\s*à\.?\s*t\.?(?!\w)/gi, 'c.t.')
+        .replace(/\bc\.\s*à\.?\s*s\.?(?!\w)/gi, 'c.s.')
+        .replace(/\bc\.\s*t\.?(?!\w)/gi, 'c.t.')
+        .replace(/\bc\.\s*s\.?(?!\w)/gi, 'c.s.');
+}
+
+function normalizeParsedRecipe(recipe: any) {
+    if (!recipe || typeof recipe !== 'object') return recipe;
+    if (Array.isArray(recipe.ingredients)) {
+        recipe.ingredients = recipe.ingredients.map((ing: any) => {
+            if (!ing || typeof ing !== 'object' || ing.isSectionHeader) return ing;
+            return {
+                ...ing,
+                unit: normalizeFrenchSpoonUnit(typeof ing.unit === 'string' ? ing.unit : ''),
+                name: typeof ing.name === 'string' ? normalizeFrenchSpoonLabels(ing.name) : ing.name,
+            };
+        });
+    }
+    if (Array.isArray(recipe.instructions)) {
+        recipe.instructions = recipe.instructions.map((step: any) =>
+            typeof step === 'string' ? normalizeFrenchSpoonLabels(step) : step
+        );
+    }
+    return recipe;
+}
+
 async function parseRecipeFromImageInternal(imagePart: { inlineData: { data: string; mimeType: string; } }, allCategories: string[]) {
     const contents = {
         parts: [
             imagePart,
             { text: `Extrais les détails de la recette de cette image. Fournis la réponse au format JSON. La recette doit inclure le titre, les catégories, le nombre de portions (servings) et son unité (servingsUnit, ex: 'personnes'), les ingrédients (avec nom, quantité et unité), les instructions et une invite de génération d'image (imagePrompt).
 
-Règles de traduction :
-- Si la recette source est en anglais ou dans une autre langue, traduis obligatoirement et intégralement le titre, chaque nom d'ingrédient, les unités (ex: 'cups' -> 'tasses', 'tbsp' -> 'c. à s.', 'tsp' -> 'c. à t.') et toutes les étapes de préparation en français courant et naturel (ex: 'all-purpose flour' -> 'farine tout-usage', 'baking powder' -> 'poudre à pâte', 'baking soda' -> 'bicarbonate de soude', 'shortening' -> 'graisse végétale', 'heavy cream' -> 'crème 35%'). Ne laisse aucun terme en anglais dans la recette.
-
-Règles pour les ingrédients :
-- Pour les unités d'ingrédients, utilise les abréviations françaises courantes : 'tasse' ou 'tasses', 'c. à s.' pour cuillère à soupe, 'c. à t.' pour cuillère à thé, 'g', 'ml', 'lb', 'oz'.
-- Si aucune unité de mesure spécifique (comme g, tasse, c. à s.) n'est applicable (par exemple pour '1 banane' ou '2 œufs'), le champ 'unit' doit être une chaîne vide "". N'utilise pas de termes génériques comme 'unité'.
-- Pour les ingrédients sans quantité chiffrée précise (par exemple 'sel et poivre au goût', 'huile pour la cuisson', 'une pincée de cannelle'), ne mets pas 0 : omets simplement le champ 'quantity' (laisse-le vide) et intègre la précision dans le nom si nécessaire.
-- Pour les quantités exprimées en fractions dans la source (ex: 1/3, 2/3, 1/4, 1/2, 3/4, 1/8, 1 1/3), convertis-les en valeur décimale équivalente précise (par exemple 1/3 -> 0.333, 2/3 -> 0.667, 1/4 -> 0.25, 1/2 -> 0.5, 3/4 -> 0.75, 1 1/3 -> 1.333).
-- Conserve les abréviations françaises telles quelles et ne les traduis pas en anglais (par exemple, ne change pas 'c. à s.' en 'tbsp').
-- Ne convertis pas les températures (ex: °F) présentes dans la source ; conserve l'unité de température originale sans modification.
-- Si les ingrédients sont groupés en sections (par ex. 'Marinade', 'Sauce'), représente ces sections comme des éléments dans la liste d'ingrédients avec 'isSectionHeader' à true et le titre de la section dans le champ 'name'. Les ingrédients qui suivent un tel en-tête appartiennent à cette section.
+${RECIPE_TRANSLATION_RULES}
 
 Règles générales :
 - Si le nombre de portions n'est pas explicitement mentionné, omets les champs 'servings' et 'servingsUnit'. Pour les autres valeurs non présentes, essaie de faire une estimation raisonnable.
@@ -115,23 +171,13 @@ Règles générales :
 - La réponse doit être entièrement en français, sauf pour 'imagePrompt' qui doit être en anglais.` }
         ]
     };
-    return generateWithFallback(contents, recipeSchema);
+    return normalizeParsedRecipe(await generateWithFallback(contents, recipeSchema));
 }
 
 async function parseRecipeFromUrlInternal(url: string, allCategories: string[]) {
     const contents = `Extrais les détails de la recette de l'URL suivante : ${url}. Fournis la réponse au format JSON. La recette doit inclure le titre, les catégories, le nombre de portions (servings) et son unité (servingsUnit, ex: 'personnes'), les ingrédients (avec nom, quantité et unité), les instructions et une invite de génération d'image (imagePrompt).
 
-Règles de traduction :
-- Si la recette source est en anglais ou dans une autre langue, traduis obligatoirement et intégralement le titre, chaque nom d'ingrédient, les unités (ex: 'cups' -> 'tasses', 'tbsp' -> 'c. à s.', 'tsp' -> 'c. à t.') et toutes les étapes de préparation en français courant et naturel (ex: 'all-purpose flour' -> 'farine tout-usage', 'baking powder' -> 'poudre à pâte', 'baking soda' -> 'bicarbonate de soude', 'shortening' -> 'graisse végétale', 'heavy cream' -> 'crème 35%'). Ne laisse aucun terme en anglais dans la recette.
-
-Règles pour les ingrédients :
-- Pour les unités d'ingrédients, utilise les abréviations françaises courantes : 'tasse' ou 'tasses', 'c. à s.' pour cuillère à soupe, 'c. à t.' pour cuillère à thé, 'g', 'ml', 'lb', 'oz'.
-- Si aucune unité de mesure spécifique (comme g, tasse, c. à s.) n'est applicable (par exemple pour '1 banane' ou '2 œufs'), le champ 'unit' doit être une chaîne vide "". N'utilise pas de termes génériques comme 'unité'.
-- Pour les ingrédients sans quantité chiffrée précise (par exemple 'sel et poivre au goût', 'huile pour la cuisson', 'une pincée de cannelle'), ne mets pas 0 : omets simplement le champ 'quantity' (laisse-le vide) et intègre la précision dans le nom si nécessaire.
-- Pour les quantités exprimées en fractions dans la source (ex: 1/3, 2/3, 1/4, 1/2, 3/4, 1/8, 1 1/3), convertis-les en valeur décimale équivalente précise (par exemple 1/3 -> 0.333, 2/3 -> 0.667, 1/4 -> 0.25, 1/2 -> 0.5, 3/4 -> 0.75, 1 1/3 -> 1.333).
-- Conserve les abréviations françaises telles quelles et ne les traduis pas en anglais (par exemple, ne change pas 'c. à s.' en 'tbsp').
-- Ne convertis pas les températures (ex: °F) présentes dans la source ; conserve l'unité de température originale sans modification.
-- Si les ingrédients sont groupés en sections (par ex. 'Marinade', 'Sauce'), représente ces sections comme des éléments dans la liste d'ingrédients avec 'isSectionHeader' à true et le titre de la section dans le champ 'name'. Les ingrédients qui suivent un tel en-tête appartiennent à cette section.
+${RECIPE_TRANSLATION_RULES}
 
 Règles générales :
 - Si le nombre de portions n'est pas explicitement mentionné, omets les champs 'servings' et 'servingsUnit'. Pour les autres valeurs non présentes, essaie de faire une estimation raisonnable.
@@ -139,7 +185,7 @@ Règles générales :
 - Pour le titre de la recette, mets en majuscule uniquement la première lettre du premier mot (cas de la phrase).
 - Pour 'imagePrompt', écris une description photographique culinaire détaillée en anglais pour un modèle de génération d'image : photographie culinaire professionnelle en gros plan (close-up food photography, appetizing plating and presentation, soft natural warm lighting, shallow depth of field, 8k resolution, food magazine quality), sans texte, sans typographie et sans personnes.
 - La réponse doit être entièrement en français, sauf pour 'imagePrompt' qui doit être en anglais.`;
-    return generateWithFallback(contents, recipeSchema);
+    return normalizeParsedRecipe(await generateWithFallback(contents, recipeSchema));
 }
 
 async function generateImageFromPromptInternal(prompt: string) {
